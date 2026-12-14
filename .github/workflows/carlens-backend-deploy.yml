@@ -477,10 +477,10 @@ jobs:
               echo "========== RUNNING MIGRATIONS ($MIGRATION_SERVICE) =========="
               # Dependencies start as declared by depends_on in the Compose file.
               STACK_ATTEMPTED=1
-              set -f
-              # shellcheck disable=SC2086
-              compose run --rm --pull missing "$MIGRATION_SERVICE" $MIGRATION_COMMAND
-              set +f
+              # Run through sh -c inside the container: does not depend on the
+              # droplet login shell's word splitting, and allows `cd x && ...`.
+              compose run --rm --pull missing "$MIGRATION_SERVICE" \
+                sh -c "$MIGRATION_COMMAND"
             else
               echo "========== NO MIGRATIONS CONFIGURED; SKIPPING =========="
             fi
