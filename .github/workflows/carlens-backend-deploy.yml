@@ -276,12 +276,45 @@ jobs:
 
           chmod 600 deployment/.env
 
+          # The droplet never builds (--no-build). A service with `build:` and
+          # no `image:` gets the implicit name <project>-<service>:latest, which
+          # does not exist there. Point every service that builds from the repo
+          # root with the default Dockerfile (what build-push built) at ${IMAGE}.
+          # Explicit `image:` keys are left untouched.
+          if ! command -v yq >/dev/null; then
+            echo "::error::yq is required to prepare the Compose file"
+            exit 1
+          fi
+          IMAGE_REF='${IMAGE}' yq -i '
+            with(.services[] | select(
+                .build != null and .image == null and
+                (
+                  ((.build | tag) == "!!str" and (.build == "." or .build == "./")) or
+                  ((.build | tag) == "!!map" and
+                    ((.build.context // ".") == "." or .build.context == "./") and
+                    ((.build.dockerfile // "Dockerfile") == "Dockerfile" or
+                      .build.dockerfile == "./Dockerfile"))
+                )
+              );
+              .image = strenv(IMAGE_REF)
+            )
+          ' deployment/docker-compose.yml
+
           # Native Compose validation (syntax, interpolation, references).
           # The Compose file is the source of truth; no services are enforced.
           COMPOSE_JSON="$RUNNER_TEMP/carlens-compose.json"
           docker compose --env-file deployment/.env \
             -f deployment/docker-compose.yml config --format json \
             > "$COMPOSE_JSON"
+
+          # Any remaining build-only service cannot start on the droplet.
+          UNBUILT="$(jq -r \
+            '[.services | to_entries[] | select(.value.build != null and .value.image == null) | .key] | join(", ")' \
+            "$COMPOSE_JSON")"
+          if [ -n "$UNBUILT" ]; then
+            echo "::error::Services build from a non-root context and have no image (the droplet does not build): $UNBUILT"
+            exit 1
+          fi
 
           if ! jq -e --arg image "$IMAGE" \
             'any(.services[]; .image == $image)' "$COMPOSE_JSON" >/dev/null; then
