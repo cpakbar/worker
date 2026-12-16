@@ -1,0 +1,134 @@
+name: Creator Commerce backend deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_to_production:
+        description: Deploy this main branch image to production after publishing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: creator-commerce-production
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+      source_sha: ${{ steps.publish.outputs.source_sha }}
+    steps:
+      - name: Check out the backend
+        uses: actions/checkout@v6
+        with:
+          repository: cpakbar/creplus-django
+          ref: main
+          token: ${{ secrets.CREATOR_BACKEND_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Build and publish to GHCR
+        id: publish
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          source_sha=$(git rev-parse HEAD)
+          image="ghcr.io/cpakbar/creplus-django:$source_sha"
+          docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/cpakbar/creplus-django" --tag "$image" .
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"
+          published_image=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
+          {
+            printf 'image=%s\n' "$published_image"
+            printf 'source_sha=%s\n' "$source_sha"
+          } >> "$GITHUB_OUTPUT"
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deploy_to_production
+    needs: publish
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 20
+    steps:
+      - name: Check out deployment files
+        uses: actions/checkout@v6
+        with:
+          repository: cpakbar/creplus-django
+          ref: ${{ needs.publish.outputs.source_sha }}
+          token: ${{ secrets.CREATOR_BACKEND_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Export the application environment
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          env-slug: prod
+          secret-path: /backend
+          include-imports: false
+          export-type: file
+          file-output-path: /.env.deploy
+
+      - name: Load SSH and registry credentials
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          env-slug: prod
+          secret-path: /deploy
+          include-imports: false
+          export-type: env
+
+      - name: Transfer release and deploy over SSH
+        shell: bash
+        env:
+          IMAGE: ${{ needs.publish.outputs.image }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${DEPLOY_HOST:?Set DEPLOY_HOST in Infisical /deploy}"
+          : "${DEPLOY_USER:?Set DEPLOY_USER in Infisical /deploy}"
+          : "${DEPLOY_SSH_KEY:?Set DEPLOY_SSH_KEY in Infisical /deploy}"
+          : "${DEPLOY_KNOWN_HOSTS:?Set DEPLOY_KNOWN_HOSTS in Infisical /deploy}"
+          : "${GHCR_USERNAME:?Set GHCR_USERNAME in Infisical /deploy}"
+          : "${GHCR_PAT:?Set GHCR_PAT in Infisical /deploy}"
+          [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]
+          [[ "$DEPLOY_USER" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]
+          [[ "$GHCR_USERNAME" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]
+          test -s .env.deploy
+
+          staging=$(mktemp -d)
+          trap 'rm -rf -- "$staging"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$staging/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$staging/known_hosts"
+          mkdir "$staging/release"
+          mv .env.deploy "$staging/release/.env"
+          chmod 600 "$staging/release/.env"
+          cp compose.prod.yaml .github/scripts/deploy-production.sh "$staging/release/"
+          printf '%s\n' "$IMAGE" > "$staging/release/image"
+
+          app_dir=/opt/social-media
+          release="$app_dir/releases/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          remote=(ssh -i "$staging/key" -o IdentitiesOnly=yes -o BatchMode=yes
+            -o ConnectTimeout=15 -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$staging/known_hosts" "$DEPLOY_USER@$DEPLOY_HOST")
+
+          tar -C "$staging/release" -cf - . | "${remote[@]}" \
+            "umask 077; mkdir -p '$app_dir/releases' && mkdir '$release' && tar -xf - -C '$release'"
+          printf '%s\n' "$GHCR_PAT" | "${remote[@]}" \
+            "bash '$release/deploy-production.sh' '$app_dir' '$release' '$GHCR_USERNAME'"
+
+      - name: Clean up the exported environment
+        if: always()
+        run: rm -f .env.deploy
