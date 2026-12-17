@@ -1,119 +1,599 @@
-name: Creator Frontend Build
+name: Creator Frontend Prod Deploy
 
-on:
+# Flow:
+#   cpakbar/creator (trigger workflow) --repository_dispatch--> this workflow
+#   1. build-push: checkout frontend source, write NEXT_PUBLIC_* from Infisical
+#      (/frontend) into .env.production, docker build, push to GHCR.
+#   2. deploy: load server credentials from Infisical (/frontend), ship the
+#      frontend repo's docker-compose.yml + runtime .env to the droplet, pull
+#      the image, `compose up --wait`, roll back to the previous config if the
+#      healthcheck fails.
+#   3. notify-pr: comment the result on the source PR (if any).
+#
+# The droplet never builds; it only pulls the image.
+
+"on":
   repository_dispatch:
-    types: [creator-frontend-build]
+    types: [creator-frontend-prod-deploy]
+
   workflow_dispatch:
     inputs:
-      ref:
-        description: Branch, tag, or commit SHA in cpakbar/crea-next
+      repository:
+        description: "Creator frontend repository (OWNER/REPO)"
+        required: true
+        default: cpakbar/creator
         type: string
+      ref:
+        description: "Branch, tag or commit SHA"
         required: true
         default: main
-      django_origin:
-        description: HTTPS origin of the Django API
         type: string
-        required: true
-        default: https://creator.akbarcp.com
 
-permissions: {}
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: creator-frontend-production
+  cancel-in-progress: false
+
+env:
+  INFISICAL_ENV: prod
+  # Everything for the frontend lives here: server credentials (DROPLET_*,
+  # GHCR_*), the frontend's own DROPLET_APP_DIR, and NEXT_PUBLIC_* build vars.
+  INFISICAL_APP_PATH: /frontend
 
 jobs:
-  build:
-    if: github.repository == 'cpakbar/worker'
+  build-push:
+    name: Build image & push to GHCR
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-    permissions:
-      packages: write
-    steps:
-      - name: Validate the frontend build request
-        id: request
-        shell: bash
-        env:
-          DISPATCH_REPO: ${{ github.event.client_payload.repository }}
-          DISPATCH_REF: ${{ github.event.client_payload.ref }}
-          DISPATCH_SHA: ${{ github.event.client_payload.sha }}
-          DISPATCH_ORIGIN: ${{ github.event.client_payload.django_origin }}
-          MANUAL_REF: ${{ inputs.ref }}
-          MANUAL_ORIGIN: ${{ inputs.django_origin }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == repository_dispatch ]]; then
-            if [[ "$DISPATCH_REPO" != cpakbar/crea-next ||
-                  ! "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ||
-                  "$DISPATCH_REF" != "$DISPATCH_SHA" ]]; then
-              echo "::error::Expected a matching ref and commit SHA from cpakbar/crea-next."
-              exit 1
-            fi
-            ref="$DISPATCH_SHA"
-            origin="$DISPATCH_ORIGIN"
-          else
-            ref="$MANUAL_REF"
-            origin="$MANUAL_ORIGIN"
-          fi
-          if [[ -z "$ref" || "$ref" == *$'\n'* || "$ref" == *$'\r'* ||
-                ! "$origin" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
-            echo "::error::A source ref and an HTTPS Django origin without a path are required."
-            exit 1
-          fi
-          printf 'ref=%s\norigin=%s\n' "$ref" "$origin" >> "$GITHUB_OUTPUT"
 
-      - name: Check out the private frontend repository
-        uses: actions/checkout@v6
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      sha: ${{ steps.meta.outputs.sha }}
+
+    steps:
+      - name: Checkout private source repository
+        uses: actions/checkout@v4
         with:
-          repository: cpakbar/crea-next
-          ref: ${{ steps.request.outputs.ref }}
-          token: ${{ secrets.CREATOR_FRONTEND_READ_TOKEN }}
-          path: frontend
+          repository: ${{ github.event.client_payload.repository || inputs.repository }}
+          ref: ${{ github.event.client_payload.sha || github.event.client_payload.ref || inputs.ref }}
+          token: ${{ secrets.CREATOR_FRONTEND_REPO_PAT }}
+          path: src
           persist-credentials: false
 
-      - name: Build and smoke-test the frontend image
-        id: image
+      - name: Set image tags
+        id: meta
         shell: bash
-        working-directory: frontend
-        env:
-          DJANGO_ORIGIN: ${{ steps.request.outputs.origin }}
+        working-directory: src
         run: |
           set -euo pipefail
-          sha="$(git rev-parse HEAD)"
-          image="ghcr.io/cpakbar/crea-next:$sha"
-          # The worker is public and build output could contain private source.
-          if ! docker build --build-arg DJANGO_ORIGIN="$DJANGO_ORIGIN" \
-            --label org.opencontainers.image.source=https://github.com/cpakbar/crea-next \
-            --label org.opencontainers.image.revision="$sha" \
-            --tag "$image" . >"$RUNNER_TEMP/frontend-build.log" 2>&1; then
-            echo "::error::Frontend Docker build failed. Reproduce the build in the private frontend checkout."
+
+          if [ ! -f Dockerfile ]; then
+            echo "::error::Dockerfile not found in the frontend repository"
             exit 1
           fi
-          container="$(docker run --detach --publish 127.0.0.1::3000 "$image")"
-          trap 'docker rm --force "$container" >/dev/null' EXIT
-          for attempt in {1..30}; do
-            health="$(docker inspect --format '{{.State.Health.Status}}' "$container")"
-            if [[ "$health" == healthy || "$health" == unhealthy ]]; then
+
+          SHA="$(git rev-parse HEAD)"
+          SHA="${SHA:0:12}"
+
+          OWNER_LC="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          BASE="ghcr.io/${OWNER_LC}/creator-frontend"
+
+          echo "image=${BASE}:${SHA}" >> "$GITHUB_OUTPUT"
+          echo "base=${BASE}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Docker Compose file
+        shell: bash
+        working-directory: src
+        run: |
+          set -euo pipefail
+
+          COMPOSE_FILE=""
+          for file in \
+            docker-compose.prod.yml docker-compose.prod.yaml \
+            compose.prod.yml compose.prod.yaml \
+            docker-compose.yml docker-compose.yaml \
+            compose.yml compose.yaml
+          do
+            if [ -f "$file" ]; then
+              COMPOSE_FILE="$file"
               break
             fi
-            sleep 2
           done
-          if [[ "$health" != healthy ]]; then
-            echo "::error::The frontend container did not become healthy."
+
+          if [ -z "$COMPOSE_FILE" ]; then
+            echo "::error::Docker Compose file not found in the frontend repository"
             exit 1
           fi
-          address="$(docker port "$container" 3000/tcp)"
-          curl --fail --silent --show-error --max-time 5 "http://$address/health/" |
-            jq -e '.status == "ok"' >/dev/null
-          curl --fail --silent --show-error --max-time 10 "http://$address/" >/dev/null
-          printf 'tag=%s\n' "$image" >> "$GITHUB_OUTPUT"
+          echo "Using Compose file: $COMPOSE_FILE"
 
-      - name: Publish the image to GHCR
+          mkdir -p "$RUNNER_TEMP/creator-frontend-deployment"
+          cp "$COMPOSE_FILE" "$RUNNER_TEMP/creator-frontend-deployment/docker-compose.yml"
+
+      - name: Upload Docker Compose artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: creator-frontend-deployment
+          path: ${{ runner.temp }}/creator-frontend-deployment/docker-compose.yml
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+      # NEXT_PUBLIC_* are inlined into the bundle at `next build`, so they are
+      # needed here, not on the droplet.
+      - name: Export frontend config from Infisical
+        uses: Infisical/secrets-action@v1.0.7
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: ${{ secrets.CREATOR_INFISICAL_PROJECT_SLUG }}
+          env-slug: ${{ env.INFISICAL_ENV }}
+          secret-path: ${{ env.INFISICAL_APP_PATH }}
+          export-type: file
+          file-output-path: /frontend-infisical.env
+
+      - name: Install dotenv parser
         shell: bash
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-          IMAGE: ${{ steps.image.outputs.tag }}
+        run: python3 -m pip install --disable-pip-version-check python-dotenv==1.0.1
+
+      - name: Write build-time .env.production
+        shell: bash
         run: |
           set -euo pipefail
-          printf '%s' "$GHCR_TOKEN" |
-            docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          trap 'docker logout ghcr.io >/dev/null' EXIT
-          docker push "$IMAGE"
-          digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
-          printf 'Published `%s`\n\nDigest reference: `%s`\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          umask 077
+
+          # Only NEXT_PUBLIC_* go into the build; everything else stays out of
+          # the image. NEXT_PUBLIC_API_AUTH is refused: anything NEXT_PUBLIC_
+          # is readable by every visitor in the browser bundle.
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          from dotenv import dotenv_values
+
+          src = Path("frontend-infisical.env")
+          values = dotenv_values(src)
+          blocked = {"NEXT_PUBLIC_API_AUTH"}
+          public = {k: v for k, v in values.items()
+                    if k.startswith("NEXT_PUBLIC_") and k not in blocked and v is not None}
+          for key in sorted(blocked & values.keys()):
+              print(f"::warning::{key} is set in Infisical but was NOT baked into the build (it would be public)")
+
+          required = ["NEXT_PUBLIC_API_BASE_URL", "NEXT_PUBLIC_SITE_URL"]
+          missing = [k for k in required if not public.get(k)]
+          if missing:
+              raise SystemExit(f"Missing required build vars in Infisical /frontend: {', '.join(missing)}")
+
+          def quote(v: str) -> str:
+              return '"' + v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+          out = Path("src/.env.production")
+          out.write_text("".join(f"{k}={quote(v)}\n" for k, v in sorted(public.items())), encoding="utf-8")
+          print("Build vars:", ", ".join(sorted(public)))
+          PYTHON
+
+          rm -f frontend-infisical.env
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: src
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}
+            ${{ steps.meta.outputs.base }}:latest
+          cache-from: type=gha,scope=creator-frontend
+          cache-to: type=gha,mode=max,scope=creator-frontend
+
+      - name: Cleanup build env
+        if: always()
+        shell: bash
+        run: rm -f frontend-infisical.env src/.env.production
+
+  deploy:
+    name: Transfer config, deploy & healthcheck
+    needs: build-push
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout deploy worker
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # SSH + registry credentials and the frontend app directory.
+      - name: Load deployment secrets from Infisical
+        uses: Infisical/secrets-action@v1.0.7
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: ${{ secrets.CREATOR_INFISICAL_PROJECT_SLUG }}
+          env-slug: ${{ env.INFISICAL_ENV }}
+          secret-path: ${{ env.INFISICAL_APP_PATH }}
+          export-type: env
+
+      - name: Download Docker Compose artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: creator-frontend-deployment
+          path: deployment
+
+      - name: Secure deployment directory
+        shell: bash
+        run: |
+          mkdir -p deployment
+          chmod 700 deployment
+          umask 077
+          touch deployment/.env
+          chmod 600 deployment/.env
+          chmod 600 deployment/docker-compose.yml
+
+      - name: Export frontend config from Infisical
+        uses: Infisical/secrets-action@v1.0.7
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: ${{ secrets.CREATOR_INFISICAL_PROJECT_SLUG }}
+          env-slug: ${{ env.INFISICAL_ENV }}
+          secret-path: ${{ env.INFISICAL_APP_PATH }}
+          export-type: file
+          file-output-path: /deployment/.env
+
+      - name: Install dotenv parser
+        shell: bash
+        run: python3 -m pip install --disable-pip-version-check python-dotenv==1.0.1
+
+      - name: Prepare SSH key and app directory
+        id: ssh
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          : "${DROPLET_HOST:?missing DROPLET_HOST}"
+          : "${DROPLET_USER:?missing DROPLET_USER}"
+          : "${DROPLET_SSH_KEY:?missing DROPLET_SSH_KEY}"
+          : "${GHCR_PAT:?missing GHCR_PAT}"
+          : "${DROPLET_APP_DIR:?missing DROPLET_APP_DIR}"
+
+          # Frontend directory on the droplet (Infisical /frontend). Must NOT be
+          # the backend's directory; the droplet-side guard enforces that too.
+          app_dir="${DROPLET_APP_DIR%/}"
+          if [[ ! "$app_dir" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::DROPLET_APP_DIR must be an absolute path"
+            exit 1
+          fi
+
+          key_path="$RUNNER_TEMP/creator_frontend_deploy_key"
+          printf '%b\n' "$DROPLET_SSH_KEY" > "$key_path"
+          chmod 600 "$key_path"
+          if ! grep -q 'BEGIN .*PRIVATE KEY' "$key_path"; then
+            echo "::error::DROPLET_SSH_KEY must be the full private key"
+            exit 1
+          fi
+
+          {
+            echo "host=$DROPLET_HOST"
+            echo "username=$DROPLET_USER"
+            echo "key_path=$key_path"
+            echo "app_dir=$app_dir"
+            echo "staging=$app_dir/.incoming-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate deployment files
+        id: compose
+        shell: bash
+        env:
+          IMAGE: ${{ needs.build-push.outputs.image }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          # Runtime .env: drop deployment-only keys, keep the rest, add IMAGE.
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          from dotenv.parser import parse_stream
+
+          path = Path("deployment/.env")
+          excluded = {
+              "DROPLET_HOST", "DROPLET_USER", "DROPLET_SSH_KEY",
+              "DROPLET_SSH_FINGERPRINT", "DROPLET_APP_DIR",
+              "GHCR_PAT", "GHCR_USERNAME", "INFISICAL_CLIENT_ID",
+              "INFISICAL_CLIENT_SECRET", "CREATOR_PRIVATE_REPO_PAT",
+              "CREATOR_FRONTEND_REPO_PAT",
+              "CREATOR_INFISICAL_PROJECT_SLUG", "IMAGE", "NEXT_PUBLIC_API_AUTH",
+          }
+          with path.open(encoding="utf-8", newline="") as stream:
+              bindings = list(parse_stream(stream))
+          if any(binding.error for binding in bindings):
+              raise SystemExit("Invalid dotenv syntax; refusing to transfer secrets")
+          kept = [b for b in bindings if b.key not in excluded]
+          text = "".join(b.original.string for b in kept)
+          if text and not text.endswith("\n"):
+              text += "\n"
+          with path.open("w", encoding="utf-8", newline="") as stream:
+              stream.write(text)
+          PYTHON
+
+          printf 'IMAGE=%s\n' "$IMAGE" >> deployment/.env
+          chmod 600 deployment/.env
+
+          COMPOSE_JSON="$RUNNER_TEMP/creator-frontend-compose.json"
+          docker compose --env-file deployment/.env \
+            -f deployment/docker-compose.yml config --format json \
+            > "$COMPOSE_JSON"
+
+          if ! jq -e --arg image "$IMAGE" '.services.web.image == $image' "$COMPOSE_JSON" >/dev/null; then
+            echo "::error::Compose service 'web' does not use the image built by this run"
+            exit 1
+          fi
+
+          HOST_PORT="$(jq -r '.services.web.ports[0].published // empty' "$COMPOSE_JSON")"
+          case "$HOST_PORT" in
+            ''|*[!0-9]*) echo "::error::Could not read the published host port"; exit 1 ;;
+          esac
+          # Ports used by other stacks on this droplet.
+          case " 5432 5433 5678 8000 8001 " in
+            *" $HOST_PORT "*) echo "::error::Host port $HOST_PORT belongs to another stack"; exit 1 ;;
+          esac
+          echo "host_port=$HOST_PORT" >> "$GITHUB_OUTPUT"
+          rm -f "$COMPOSE_JSON"
+
+          echo "Compose validated; host port $HOST_PORT"
+
+      - name: Transfer Docker Compose and environment to droplet
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ steps.ssh.outputs.host }}
+          username: ${{ steps.ssh.outputs.username }}
+          key_path: ${{ steps.ssh.outputs.key_path }}
+          fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
+          source: "deployment/docker-compose.yml,deployment/.env"
+          target: ${{ steps.ssh.outputs.staging }}
+          strip_components: 1
+          overwrite: true
+
+      - name: Deploy, healthcheck and roll back on failure
+        uses: appleboy/ssh-action@v1
+        env:
+          IMAGE: ${{ needs.build-push.outputs.image }}
+          GHCR_USERNAME: ${{ env.GHCR_USERNAME || github.actor }}
+          GHCR_PAT: ${{ env.GHCR_PAT }}
+          APP_DIR: ${{ steps.ssh.outputs.app_dir }}
+          STAGING: ${{ steps.ssh.outputs.staging }}
+          HOST_PORT: ${{ steps.compose.outputs.host_port }}
+        with:
+          host: ${{ steps.ssh.outputs.host }}
+          username: ${{ steps.ssh.outputs.username }}
+          key_path: ${{ steps.ssh.outputs.key_path }}
+          fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
+          command_timeout: 15m
+          envs: IMAGE,GHCR_USERNAME,GHCR_PAT,APP_DIR,STAGING,HOST_PORT
+          script: |
+            set -euo pipefail
+            umask 077
+
+            echo "========== CREATOR FRONTEND PRODUCTION DEPLOYMENT =========="
+
+            : "${IMAGE:?missing IMAGE}"
+            : "${GHCR_USERNAME:?missing GHCR_USERNAME}"
+            : "${GHCR_PAT:?missing GHCR_PAT}"
+            : "${APP_DIR:?missing APP_DIR}"
+            : "${STAGING:?missing STAGING}"
+            : "${HOST_PORT:?missing HOST_PORT}"
+            DEPLOY_IMAGE="$IMAGE"
+            # Compose must read IMAGE from the active .env, including after rollback.
+            unset IMAGE
+            CONTAINER=creator_frontend
+            WAIT_TIMEOUT=180
+
+            compose() {
+              docker compose --env-file .env -f docker-compose.yml "$@"
+            }
+
+            test -s "$STAGING/docker-compose.yml"
+            test -s "$STAGING/.env"
+            chmod 600 "$STAGING/.env"
+
+            # ---- Port guard: never take a port another project is using. ----
+            PORT_OWNER="$(docker ps --filter "publish=${HOST_PORT}" --format '{{.Names}}' | paste -sd, -)"
+            if [ -n "$PORT_OWNER" ] && [ "$PORT_OWNER" != "$CONTAINER" ]; then
+              echo "::error::Host port ${HOST_PORT} is already published by: ${PORT_OWNER}"
+              rm -rf "$STAGING"
+              exit 1
+            fi
+            if [ -z "$PORT_OWNER" ] && command -v ss >/dev/null 2>&1 &&
+              ss -Hltn "sport = :${HOST_PORT}" | grep -q .; then
+              echo "::error::Host port ${HOST_PORT} is in use by a non-Docker process"
+              ss -ltnp "sport = :${HOST_PORT}" 2>/dev/null || true
+              rm -rf "$STAGING"
+              exit 1
+            fi
+            echo "Host port ${HOST_PORT}: free (owner: ${PORT_OWNER:-none})"
+
+            cd "$APP_DIR"
+
+            # ---- Directory guard: never take over another project's folder
+            # (e.g. the backend's DROPLET_APP_DIR copied by mistake). ----
+            abort_dir() {
+              echo "::error::$1"
+              echo "::error::DROPLET_APP_DIR in Infisical /frontend must be a folder used only by the frontend"
+              rm -rf "$STAGING"
+              exit 1
+            }
+            if [ -f docker-compose.yml ] &&
+              ! grep -Eq '^name:[[:space:]]*creator-frontend[[:space:]]*$' docker-compose.yml; then
+              abort_dir "$APP_DIR/docker-compose.yml belongs to another project"
+            fi
+            OTHER_PROJECTS="$(docker ps -a \
+              --filter "label=com.docker.compose.project.working_dir=$(pwd -P)" \
+              --format '{{.Label "com.docker.compose.project"}}' \
+              | sort -u | grep -vx 'creator-frontend' | paste -sd, - || true)"
+            if [ -n "$OTHER_PROJECTS" ]; then
+              abort_dir "$APP_DIR is the working directory of other compose project(s): $OTHER_PROJECTS"
+            fi
+
+            HAD_PREVIOUS=0
+            PROMOTION_STARTED=0
+            STACK_ATTEMPTED=0
+            DEPLOY_SUCCEEDED=0
+            LOGGED_IN=0
+            BACKUP_DIR=""
+
+            if [ -e docker-compose.yml ] || [ -e .env ]; then
+              if [ ! -f docker-compose.yml ] || [ ! -f .env ]; then
+                echo "::error::Existing deployment has only one configuration file"
+                exit 1
+              fi
+              HAD_PREVIOUS=1
+              mkdir -p .rollback
+              chmod 700 .rollback
+              BACKUP_DIR="$(mktemp -d "$APP_DIR/.rollback/deploy.XXXXXXXX")"
+              install -m 600 docker-compose.yml "$BACKUP_DIR/docker-compose.yml"
+              install -m 600 .env "$BACKUP_DIR/.env"
+              echo "Previous configuration backed up in $BACKUP_DIR"
+              # Keep the 5 most recent backups.
+              ls -1dt .rollback/deploy.* 2>/dev/null | tail -n +6 | xargs -r rm -rf
+            fi
+
+            cleanup() {
+              result=$?
+              trap - EXIT
+              set +e
+
+              if [ "$DEPLOY_SUCCEEDED" -ne 1 ] && [ "$PROMOTION_STARTED" -eq 1 ]; then
+                echo "========== DEPLOYMENT FAILED; ROLLING BACK =========="
+                compose logs --tail 100 web 2>/dev/null || true
+                stopped=1
+                if [ "$STACK_ATTEMPTED" -eq 1 ]; then
+                  compose down || stopped=0
+                fi
+
+                if [ "$HAD_PREVIOUS" -eq 1 ]; then
+                  install -m 600 "$BACKUP_DIR/docker-compose.yml" docker-compose.yml
+                  install -m 600 "$BACKUP_DIR/.env" .env
+                  if [ "$STACK_ATTEMPTED" -eq 1 ]; then
+                    compose up -d --no-build --pull never ||
+                      echo "::error::Previous stack could not be restarted"
+                  fi
+                elif [ "$stopped" -eq 1 ]; then
+                  rm -f docker-compose.yml .env
+                else
+                  echo "::error::Could not stop the new stack; configuration files retained"
+                fi
+              fi
+
+              if [ "$LOGGED_IN" -eq 1 ]; then
+                docker logout ghcr.io >/dev/null 2>&1 || true
+              fi
+              rm -f "$STAGING/docker-compose.yml" "$STAGING/.env"
+              rmdir "$STAGING" 2>/dev/null || true
+              exit "$result"
+            }
+            trap cleanup EXIT
+
+            PROMOTION_STARTED=1
+            mv -f "$STAGING/docker-compose.yml" docker-compose.yml
+            mv -f "$STAGING/.env" .env
+            chmod 600 docker-compose.yml .env
+            compose config --quiet
+
+            echo "========== PULLING IMAGE =========="
+            printf '%s\n' "$GHCR_PAT" | docker login ghcr.io \
+              -u "$GHCR_USERNAME" --password-stdin
+            LOGGED_IN=1
+            docker pull "$DEPLOY_IMAGE"
+            docker logout ghcr.io >/dev/null
+            LOGGED_IN=0
+
+            echo "========== DEPLOYING STACK =========="
+            # --wait blocks until the container is healthy; fails otherwise.
+            STACK_ATTEMPTED=1
+            compose up -d --no-build --pull never \
+              --wait --wait-timeout "$WAIT_TIMEOUT"
+
+            compose ps
+            DEPLOY_SUCCEEDED=1
+
+            # Free disk: remove old frontend images not used by any container.
+            docker image ls --format '{{.Repository}}:{{.Tag}}' \
+              | grep '/creator-frontend:' | grep -vxF "$DEPLOY_IMAGE" \
+              | xargs -r docker image rm >/dev/null 2>&1 || true
+
+            echo "========== DEPLOYMENT SUCCESSFUL: $DEPLOY_IMAGE (127.0.0.1:${HOST_PORT}) =========="
+
+      - name: Remove staged files from droplet
+        if: always() && steps.ssh.outcome == 'success'
+        uses: appleboy/ssh-action@v1
+        env:
+          STAGING: ${{ steps.ssh.outputs.staging }}
+        with:
+          host: ${{ steps.ssh.outputs.host }}
+          username: ${{ steps.ssh.outputs.username }}
+          key_path: ${{ steps.ssh.outputs.key_path }}
+          fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
+          envs: STAGING
+          script: |
+            set -eu
+            staging="${STAGING:?missing STAGING}"
+            if [ -d "$staging" ]; then
+              rm -f "$staging/docker-compose.yml" "$staging/.env"
+              rmdir "$staging"
+            fi
+
+      # Never retain the environment file or private key on the runner.
+      - name: Cleanup runner secrets
+        if: always()
+        shell: bash
+        run: |
+          rm -f deployment/.env
+          rm -f "$RUNNER_TEMP/creator-frontend-compose.json"
+          rm -f "$RUNNER_TEMP/creator_frontend_deploy_key"
+
+  notify-pr:
+    name: Comment deployment status on PR
+    needs: deploy
+    if: |
+      always() &&
+      github.event.client_payload.pr_number != null
+    runs-on: ubuntu-latest
+
+    env:
+      PRIVATE_REPO: ${{ github.event.client_payload.repository }}
+      PR_NUMBER: ${{ github.event.client_payload.pr_number }}
+      REPO_PAT: ${{ secrets.CREATOR_FRONTEND_REPO_PAT }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+    steps:
+      - name: Comment deployment status on PR (success)
+        if: needs.deploy.result == 'success'
+        run: |
+          set -euo pipefail
+          curl -fsS -X POST \
+            -H "Authorization: token $REPO_PAT" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${PRIVATE_REPO}/issues/${PR_NUMBER}/comments" \
+            -d "$(jq -cn --arg url "$RUN_URL" '{body:("✅ Frontend production deployment succeeded (" + $url + ")")}')"
+
+      - name: Comment deployment status on PR (failure)
+        if: needs.deploy.result != 'success'
+        run: |
+          set -euo pipefail
+          curl -fsS -X POST \
+            -H "Authorization: token $REPO_PAT" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${PRIVATE_REPO}/issues/${PR_NUMBER}/comments" \
+            -d "$(jq -cn --arg url "$RUN_URL" '{body:("❌ Frontend production deployment failed (" + $url + ")")}')"
