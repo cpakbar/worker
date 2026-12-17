@@ -1,173 +1,566 @@
-name: Creator Commerce backend deployment
+name: Creator Django Prod Deploy
 
-on:
+"on":
+  repository_dispatch:
+    types: [creator-django-prod-deploy]
+
   workflow_dispatch:
     inputs:
-      deploy_to_production:
-        description: Deploy this main branch image to production after publishing
-        type: boolean
-        default: false
+      repository:
+        description: "Creator source repository (OWNER/REPO)"
+        required: true
+        type: string
+      ref:
+        description: "Branch, tag or commit SHA"
+        required: true
+        default: main
+        type: string
+      migration_service:
+        description: "Compose service to run migrations in (empty = first service using the built image)"
+        required: false
+        default: ""
+        type: string
+      migration_command:
+        description: "Migration command (\"none\" to skip)"
+        required: false
+        default: python manage.py migrate --noinput
+        type: string
 
 permissions:
   contents: read
+  packages: write
 
 concurrency:
-  group: creator-commerce-production
+  group: creator-django-production
   cancel-in-progress: false
 
 jobs:
-  publish:
+  build-push:
+    name: Build image & push to GHCR
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
+
     outputs:
-      image: ${{ steps.publish.outputs.image }}
-      source_sha: ${{ steps.publish.outputs.source_sha }}
+      image: ${{ steps.meta.outputs.image }}
+      base: ${{ steps.meta.outputs.base }}
+      sha: ${{ steps.meta.outputs.sha }}
+
     steps:
-      - name: Check out the backend
-        uses: actions/checkout@v6
+      - name: Checkout private source repository
+        uses: actions/checkout@v4
         with:
-          repository: cpakbar/creplus-django
-          ref: main
-          token: ${{ secrets.CREATOR_BACKEND_READ_TOKEN }}
+          repository: ${{ github.event.client_payload.repository || inputs.repository }}
+          ref: ${{ github.event.client_payload.sha || github.event.client_payload.ref || inputs.ref }}
+          token: ${{ secrets.CREATOR_PRIVATE_REPO_PAT }}
           persist-credentials: false
 
-      - name: Build and publish to GHCR
-        id: publish
+      - name: Set image tags
+        id: meta
         shell: bash
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          source_sha=$(git rev-parse HEAD)
-          image="ghcr.io/cpakbar/creplus-django:$source_sha"
-          docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/cpakbar/creplus-django" --tag "$image" .
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker push "$image"
-          published_image=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
-          {
-            printf 'image=%s\n' "$published_image"
-            printf 'source_sha=%s\n' "$source_sha"
-          } >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+
+          SHA="$(git rev-parse HEAD)"
+          SHA="${SHA:0:12}"
+
+          OWNER_LC="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          BASE="ghcr.io/${OWNER_LC}/creator-django"
+
+          echo "image=${BASE}:${SHA}" >> "$GITHUB_OUTPUT"
+          echo "base=${BASE}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Docker Compose file
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          COMPOSE_FILE=""
+
+          for file in \
+            docker-compose.prod.yml \
+            docker-compose.prod.yaml \
+            compose.prod.yml \
+            compose.prod.yaml \
+            docker-compose.yml \
+            docker-compose.yaml \
+            compose.yml \
+            compose.yaml
+          do
+            if [ -f "$file" ]; then
+              COMPOSE_FILE="$file"
+              break
+            fi
+          done
+
+          if [ -z "$COMPOSE_FILE" ]; then
+            echo "::error::Docker Compose file not found in source repository"
+            exit 1
+          fi
+
+          echo "Using Compose file: $COMPOSE_FILE"
+
+          mkdir -p "$RUNNER_TEMP/creator-deployment"
+
+          cp "$COMPOSE_FILE" \
+            "$RUNNER_TEMP/creator-deployment/docker-compose.yml"
+
+      - name: Upload Docker Compose artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: creator-deployment
+          path: ${{ runner.temp }}/creator-deployment/docker-compose.yml
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}
+            ${{ steps.meta.outputs.base }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
   deploy:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deploy_to_production
-    needs: publish
+    name: Transfer environment, migrate, deploy & healthcheck
+    needs: build-push
     runs-on: ubuntu-latest
     environment: production
-    timeout-minutes: 20
+
     steps:
-      - name: Check out deployment files
-        uses: actions/checkout@v6
+      - name: Checkout deploy worker
+        uses: actions/checkout@v4
         with:
-          repository: cpakbar/creplus-django
-          ref: ${{ needs.publish.outputs.source_sha }}
-          token: ${{ secrets.CREATOR_BACKEND_READ_TOKEN }}
           persist-credentials: false
 
-      - name: Prepare the environment file
-        shell: bash
-        run: install -m 600 /dev/null .env.deploy
-
-      - name: Export the shared Infisical folder
-        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
+      # Fetch SSH and registry credentials.
+      - name: Load deployment secrets from Infisical
+        uses: Infisical/secrets-action@v1.0.7
         with:
           method: universal
           client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
           client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
-          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
+          project-slug: ${{ secrets.CREATOR_INFISICAL_PROJECT_SLUG }}
           env-slug: prod
           secret-path: /backend
-          include-imports: false
-          export-type: file
-          file-output-path: /.env.deploy
-
-      - name: Install dotenv parser
-        run: python3 -m pip install --disable-pip-version-check python-dotenv==1.0.1
-
-      - name: Keep application settings in the release environment
-        shell: bash
-        run: |
-          python3 - <<'PYTHON'
-          from pathlib import Path
-
-          from dotenv.parser import parse_stream
-
-          path = Path(".env.deploy")
-          required = {"DJANGO_SECRET_KEY", "PGDATABASE", "PGUSER", "PGPASSWORD"}
-          optional = {
-              "BACKEND_PORT", "DJANGO_ALLOWED_HOSTS", "DJANGO_TRUSTED_ORIGINS",
-              "INSTAGRAM_WORKSPACE", "INSTAGRAM_ACCOUNT_ID", "INSTAGRAM_ACCESS_TOKEN",
-              "INSTAGRAM_APP_SECRET", "INSTAGRAM_VERIFY_TOKEN", "INSTAGRAM_API_VERSION",
-              "INSTAGRAM_PUBLIC_ORIGIN", "INSTAGRAM_SENDER_WORKSPACE",
-              "INSTAGRAM_SENDER_DASHBOARD_URL",
-          }
-
-          with path.open(encoding="utf-8", newline="") as stream:
-              bindings = list(parse_stream(stream))
-          if any(binding.error for binding in bindings):
-              raise SystemExit("Invalid Infisical dotenv export")
-          application = [
-              binding for binding in bindings if binding.key in required | optional
-          ]
-          missing = required - {binding.key for binding in application if binding.value}
-          if missing:
-              raise SystemExit(f"Missing application settings: {', '.join(sorted(missing))}")
-          with path.open("w", encoding="utf-8", newline="") as stream:
-              stream.writelines(binding.original.string for binding in application)
-          PYTHON
-
-      - name: Load SSH and registry credentials
-        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
-        with:
-          method: universal
-          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
-          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
-          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
-          env-slug: prod
-          secret-path: /backend
-          include-imports: false
           export-type: env
 
-      - name: Transfer release and deploy over SSH
+      - name: Prepare SSH key
+        id: ssh
         shell: bash
-        env:
-          IMAGE: ${{ needs.publish.outputs.image }}
         run: |
           set -euo pipefail
           umask 077
-          : "${DEPLOY_HOST:?Set DEPLOY_HOST in Infisical /backend}"
-          : "${DEPLOY_USER:?Set DEPLOY_USER in Infisical /backend}"
-          : "${DEPLOY_SSH_KEY:?Set DEPLOY_SSH_KEY in Infisical /backend}"
-          : "${DEPLOY_KNOWN_HOSTS:?Set DEPLOY_KNOWN_HOSTS in Infisical /backend}"
-          : "${GHCR_USERNAME:?Set GHCR_USERNAME in Infisical /backend}"
-          : "${GHCR_PAT:?Set GHCR_PAT in Infisical /backend}"
-          [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]
-          [[ "$DEPLOY_USER" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]
-          [[ "$GHCR_USERNAME" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]
-          test -s .env.deploy
 
-          staging=$(mktemp -d)
-          trap 'rm -rf -- "$staging"' EXIT
-          printf '%s\n' "$DEPLOY_SSH_KEY" > "$staging/key"
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$staging/known_hosts"
-          mkdir "$staging/release"
-          mv .env.deploy "$staging/release/.env"
-          chmod 600 "$staging/release/.env"
-          cp compose.prod.yaml .github/scripts/deploy-production.sh "$staging/release/"
-          printf '%s\n' "$IMAGE" > "$staging/release/image"
+          : "${DROPLET_HOST:?missing DROPLET_HOST}"
+          : "${DROPLET_USER:?missing DROPLET_USER}"
+          : "${DROPLET_SSH_KEY:?missing DROPLET_SSH_KEY}"
+          : "${GHCR_PAT:?missing GHCR_PAT}"
 
-          app_dir=/opt/social-media
-          release="$app_dir/releases/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          remote=(ssh -i "$staging/key" -o IdentitiesOnly=yes -o BatchMode=yes
-            -o ConnectTimeout=15 -o StrictHostKeyChecking=yes
-            -o "UserKnownHostsFile=$staging/known_hosts" "$DEPLOY_USER@$DEPLOY_HOST")
+          : "${DROPLET_APP_DIR:?missing DROPLET_APP_DIR}"
 
-          tar -C "$staging/release" -cf - . | "${remote[@]}" \
-            "umask 077; mkdir -p '$app_dir/releases' && mkdir '$release' && tar -xf - -C '$release'"
-          printf '%s\n' "$GHCR_PAT" | "${remote[@]}" \
-            "bash '$release/deploy-production.sh' '$app_dir' '$release' '$GHCR_USERNAME'"
+          # Application directory on the droplet, from Infisical.
+          app_dir="${DROPLET_APP_DIR%/}"
+          if [[ ! "$app_dir" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::DROPLET_APP_DIR must be an absolute path"
+            exit 1
+          fi
 
-      - name: Clean up the exported environment
+          key_path="$RUNNER_TEMP/creator_django_deploy_key"
+
+          printf '%b\n' "$DROPLET_SSH_KEY" > "$key_path"
+          chmod 600 "$key_path"
+
+          if ! grep -q 'BEGIN .*PRIVATE KEY' "$key_path"; then
+            echo "::error::DROPLET_SSH_KEY must be the full private key"
+            exit 1
+          fi
+
+          {
+            echo "host=$DROPLET_HOST"
+            echo "username=$DROPLET_USER"
+            echo "key_path=$key_path"
+            echo "app_dir=$app_dir"
+            echo "staging=$app_dir/.incoming-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download Docker Compose artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: creator-deployment
+          path: deployment
+
+      - name: Secure deployment directory
+        shell: bash
+        run: |
+          mkdir -p deployment
+          chmod 700 deployment
+          umask 077
+          touch deployment/.env
+          chmod 600 deployment/.env
+
+      # Generate the application .env inside GitHub Actions.
+      - name: Export application secrets from Infisical
+        uses: Infisical/secrets-action@v1.0.7
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: ${{ secrets.CREATOR_INFISICAL_PROJECT_SLUG }}
+          env-slug: prod
+          secret-path: /backend
+          export-type: file
+          file-output-path: /deployment/.env
+
+      - name: Install dotenv parser
+        shell: bash
+        run: python3 -m pip install --disable-pip-version-check python-dotenv==1.0.1
+
+      - name: Validate deployment files
+        id: compose
+        shell: bash
+        env:
+          IMAGE: ${{ needs.build-push.outputs.image }}
+          MIGRATION_SERVICE: ${{ github.event.client_payload.migration_service || inputs.migration_service }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          if [ ! -s deployment/.env ]; then
+            echo "::error::Generated environment file is missing or empty"
+            exit 1
+          fi
+
+          if [ ! -s deployment/docker-compose.yml ]; then
+            echo "::error::Docker Compose file is missing"
+            exit 1
+          fi
+
+          # Filter deployment-only secrets while preserving dotenv formatting.
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          from dotenv.parser import parse_stream
+          
+          path = Path("deployment/.env")
+          excluded = {
+              "DROPLET_HOST", "DROPLET_USER", "DROPLET_SSH_KEY",
+              "DROPLET_SSH_FINGERPRINT", "DROPLET_APP_DIR",
+              "GHCR_PAT", "GHCR_USERNAME", "INFISICAL_CLIENT_ID",
+              "INFISICAL_CLIENT_SECRET", "CREATOR_PRIVATE_REPO_PAT",
+              "CREATOR_INFISICAL_PROJECT_SLUG", "IMAGE",
+          }
+          with path.open(encoding="utf-8", newline="") as stream:
+              bindings = list(parse_stream(stream))
+          if any(binding.error for binding in bindings):
+              raise SystemExit("Invalid dotenv syntax; refusing to transfer secrets")
+          kept = [binding for binding in bindings if binding.key not in excluded]
+          if not any(binding.key is not None and binding.value is not None for binding in kept):
+              raise SystemExit("No application secrets remain after filtering")
+          with path.open("w", encoding="utf-8", newline="") as stream:
+              stream.write("".join(binding.original.string for binding in kept))
+          PYTHON
+
+          printf '\nIMAGE=%s\n' "$IMAGE" >> deployment/.env
+
+          chmod 600 deployment/.env
+
+          # The droplet never builds (--no-build). A service with `build:` and
+          # no `image:` gets the implicit name <project>-<service>:latest, which
+          # does not exist there. Point every service that builds from the repo
+          # root with the default Dockerfile (what build-push built) at ${IMAGE}.
+          # Explicit `image:` keys are left untouched.
+          if ! command -v yq >/dev/null; then
+            echo "::error::yq is required to prepare the Compose file"
+            exit 1
+          fi
+          IMAGE_REF='${IMAGE}' yq -i '
+            with(.services[] | select(
+                .build != null and .image == null and
+                (
+                  ((.build | tag) == "!!str" and (.build == "." or .build == "./")) or
+                  ((.build | tag) == "!!map" and
+                    ((.build.context // ".") == "." or .build.context == "./") and
+                    ((.build.dockerfile // "Dockerfile") == "Dockerfile" or
+                      .build.dockerfile == "./Dockerfile"))
+                )
+              );
+              .image = strenv(IMAGE_REF)
+            )
+          ' deployment/docker-compose.yml
+
+          # Native Compose validation (syntax, interpolation, references).
+          # The Compose file is the source of truth; no services are enforced.
+          COMPOSE_JSON="$RUNNER_TEMP/creator-compose.json"
+          docker compose --env-file deployment/.env \
+            -f deployment/docker-compose.yml config --format json \
+            > "$COMPOSE_JSON"
+
+          # Any remaining build-only service cannot start on the droplet.
+          UNBUILT="$(jq -r \
+            '[.services | to_entries[] | select(.value.build != null and .value.image == null) | .key] | join(", ")' \
+            "$COMPOSE_JSON")"
+          if [ -n "$UNBUILT" ]; then
+            echo "::error::Services build from a non-root context and have no image (the droplet does not build): $UNBUILT"
+            exit 1
+          fi
+
+          if ! jq -e --arg image "$IMAGE" \
+            'any(.services[]; .image == $image)' "$COMPOSE_JSON" >/dev/null; then
+            echo "::warning::No Compose service uses \${IMAGE}; the image built by this run will not be deployed"
+          fi
+
+          # Resolve where migrations run: explicit service, else the first
+          # service running the image built by this workflow, else skip.
+          if [ -n "$MIGRATION_SERVICE" ]; then
+            if ! jq -e --arg svc "$MIGRATION_SERVICE" \
+              '.services | has($svc)' "$COMPOSE_JSON" >/dev/null; then
+              echo "::error::Migration service is not defined in the Compose file"
+              exit 1
+            fi
+          else
+            MIGRATION_SERVICE="$(jq -r --arg image "$IMAGE" \
+              '[.services | to_entries[] | select(.value.image == $image) | .key] | first // empty' \
+              "$COMPOSE_JSON")"
+          fi
+          echo "migration_service=$MIGRATION_SERVICE" >> "$GITHUB_OUTPUT"
+
+          echo "Environment file generated successfully"
+          echo "Docker Compose configuration validated"
+          echo "Migration service: ${MIGRATION_SERVICE:-<none, migrations skipped>}"
+
+      - name: Transfer Docker Compose and environment to droplet
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ steps.ssh.outputs.host }}
+          username: ${{ steps.ssh.outputs.username }}
+          key_path: ${{ steps.ssh.outputs.key_path }}
+          fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
+          source: "deployment/docker-compose.yml,deployment/.env"
+          target: ${{ steps.ssh.outputs.staging }}
+          strip_components: 1
+          overwrite: true
+
+      - name: Deploy, healthcheck and roll back on failure
+        uses: appleboy/ssh-action@v1
+
+        env:
+          IMAGE: ${{ needs.build-push.outputs.image }}
+          GHCR_USERNAME: ${{ env.GHCR_USERNAME || github.actor }}
+          GHCR_PAT: ${{ env.GHCR_PAT }}
+          MIGRATION_SERVICE: ${{ steps.compose.outputs.migration_service }}
+          MIGRATION_COMMAND: ${{ github.event.client_payload.migration_command || inputs.migration_command || 'python manage.py migrate --noinput' }}
+          APP_DIR: ${{ steps.ssh.outputs.app_dir }}
+          STAGING: ${{ steps.ssh.outputs.staging }}
+
+        with:
+          host: ${{ steps.ssh.outputs.host }}
+          username: ${{ steps.ssh.outputs.username }}
+          key_path: ${{ steps.ssh.outputs.key_path }}
+          fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
+          command_timeout: 20m
+
+          envs: IMAGE,GHCR_USERNAME,GHCR_PAT,MIGRATION_SERVICE,MIGRATION_COMMAND,APP_DIR,STAGING
+
+          script: |
+            set -euo pipefail
+            umask 077
+
+            echo "========== CREATOR PRODUCTION DEPLOYMENT =========="
+
+            : "${IMAGE:?missing IMAGE}"
+            : "${GHCR_USERNAME:?missing GHCR_USERNAME}"
+            : "${GHCR_PAT:?missing GHCR_PAT}"
+            DEPLOY_IMAGE="$IMAGE"
+            # Compose must read IMAGE from the active .env, including after rollback.
+            unset IMAGE
+            MIGRATION_SERVICE="${MIGRATION_SERVICE:-}"
+            MIGRATION_COMMAND="${MIGRATION_COMMAND:-}"
+            WAIT_TIMEOUT=300
+
+            compose() {
+              docker compose --env-file .env -f docker-compose.yml "$@"
+            }
+
+            : "${APP_DIR:?missing APP_DIR}"
+            : "${STAGING:?missing STAGING}"
+            cd "$APP_DIR"
+
+            test -s "$STAGING/docker-compose.yml"
+            test -s "$STAGING/.env"
+            chmod 600 "$STAGING/.env"
+
+            HAD_PREVIOUS=0
+            PROMOTION_STARTED=0
+            STACK_ATTEMPTED=0
+            DEPLOY_SUCCEEDED=0
+            LOGGED_IN=0
+            BACKUP_DIR=""
+
+            if [ -e docker-compose.yml ] || [ -e .env ]; then
+              if [ ! -f docker-compose.yml ] || [ ! -f .env ]; then
+                echo "::error::Existing deployment has only one configuration file"
+                exit 1
+              fi
+              HAD_PREVIOUS=1
+              mkdir -p .rollback
+              chmod 700 .rollback
+              BACKUP_DIR="$(mktemp -d "$APP_DIR/.rollback/deploy.XXXXXXXX")"
+              install -m 600 docker-compose.yml "$BACKUP_DIR/docker-compose.yml"
+              install -m 600 .env "$BACKUP_DIR/.env"
+              echo "Previous configuration backed up in $BACKUP_DIR"
+            fi
+
+            cleanup() {
+              result=$?
+              trap - EXIT
+              set +e
+
+              if [ "$DEPLOY_SUCCEEDED" -ne 1 ] && [ "$PROMOTION_STARTED" -eq 1 ]; then
+                echo "========== DEPLOYMENT FAILED; ROLLING BACK =========="
+                stopped=1
+                if [ "$STACK_ATTEMPTED" -eq 1 ]; then
+                  compose down || stopped=0
+                fi
+
+                if [ "$HAD_PREVIOUS" -eq 1 ]; then
+                  install -m 600 "$BACKUP_DIR/docker-compose.yml" docker-compose.yml
+                  install -m 600 "$BACKUP_DIR/.env" .env
+                  if [ "$STACK_ATTEMPTED" -eq 1 ]; then
+                    compose up -d --no-build --pull never ||
+                      echo "::error::Previous stack could not be restarted"
+                  fi
+                elif [ "$stopped" -eq 1 ]; then
+                  rm -f docker-compose.yml .env
+                else
+                  echo "::error::Could not stop the new stack; configuration files retained"
+                fi
+              fi
+
+              if [ "$LOGGED_IN" -eq 1 ]; then
+                docker logout ghcr.io >/dev/null 2>&1 || true
+              fi
+              rm -f "$STAGING/docker-compose.yml" "$STAGING/.env"
+              rmdir "$STAGING" 2>/dev/null || true
+              exit "$result"
+            }
+            trap cleanup EXIT
+
+            PROMOTION_STARTED=1
+            mv -f "$STAGING/docker-compose.yml" docker-compose.yml
+            mv -f "$STAGING/.env" .env
+            chmod 600 docker-compose.yml .env
+            compose config --quiet
+
+            echo "========== PULLING IMAGES =========="
+            printf '%s\n' "$GHCR_PAT" | docker login ghcr.io \
+              -u "$GHCR_USERNAME" --password-stdin
+            LOGGED_IN=1
+            docker pull "$DEPLOY_IMAGE"
+            compose pull --ignore-buildable
+            docker logout ghcr.io >/dev/null
+            LOGGED_IN=0
+
+            if [ -n "$MIGRATION_SERVICE" ] && [ -n "$MIGRATION_COMMAND" ] &&
+              [ "$MIGRATION_COMMAND" != none ]; then
+              echo "========== RUNNING MIGRATIONS ($MIGRATION_SERVICE) =========="
+              # Dependencies start as declared by depends_on in the Compose file.
+              STACK_ATTEMPTED=1
+              # Run through sh -c inside the container: does not depend on the
+              # droplet login shell's word splitting, and allows `cd x && ...`.
+              compose run --rm --pull missing "$MIGRATION_SERVICE" \
+                sh -c "$MIGRATION_COMMAND"
+            else
+              echo "========== NO MIGRATIONS CONFIGURED; SKIPPING =========="
+            fi
+
+            echo "========== DEPLOYING STACK =========="
+            # --wait blocks until services are running, and healthy where a
+            # healthcheck is defined; it fails if any service does not get there.
+            STACK_ATTEMPTED=1
+            compose up -d --no-build --pull missing \
+              --wait --wait-timeout "$WAIT_TIMEOUT"
+
+            compose ps
+            DEPLOY_SUCCEEDED=1
+            echo "========== DEPLOYMENT SUCCESSFUL: $DEPLOY_IMAGE =========="
+
+      - name: Remove staged files from droplet
+        if: always() && steps.ssh.outcome == 'success'
+        uses: appleboy/ssh-action@v1
+        env:
+          STAGING: ${{ steps.ssh.outputs.staging }}
+        with:
+          host: ${{ steps.ssh.outputs.host }}
+          username: ${{ steps.ssh.outputs.username }}
+          key_path: ${{ steps.ssh.outputs.key_path }}
+          fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
+          envs: STAGING
+          script: |
+            set -eu
+            staging="${STAGING:?missing STAGING}"
+            if [ -d "$staging" ]; then
+              rm -f "$staging/docker-compose.yml" "$staging/.env"
+              rmdir "$staging"
+            fi
+
+      # Never retain the environment file or private key on the runner.
+      - name: Cleanup runner secrets
         if: always()
-        run: rm -f .env.deploy
+        shell: bash
+        run: |
+          rm -f deployment/.env
+          rm -f "$RUNNER_TEMP/creator-compose.json"
+          rm -f "$RUNNER_TEMP/creator_django_deploy_key"
+
+  notify-pr:
+    name: Comment deployment status on PR
+    needs: deploy
+
+    if: |
+      always() &&
+      github.event.client_payload.pr_number != null
+
+    runs-on: ubuntu-latest
+
+    env:
+      PRIVATE_REPO: ${{ github.event.client_payload.repository }}
+      PR_NUMBER: ${{ github.event.client_payload.pr_number }}
+      SHA: ${{ github.event.client_payload.sha }}
+      REPO_PAT: ${{ secrets.CREATOR_PRIVATE_REPO_PAT }}
+
+    steps:
+      - name: Comment deployment status on PR (success)
+        if: needs.deploy.result == 'success'
+        run: |
+          set -euo pipefail
+
+          curl -fsS -X POST \
+            -H "Authorization: token $REPO_PAT" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${PRIVATE_REPO}/issues/${PR_NUMBER}/comments" \
+            -d "$(jq -cn \
+              '{body:("✅ Production deployment succeeded")}')"
+
+      - name: Comment deployment status on PR (failure)
+        if: needs.deploy.result != 'success'
+        run: |
+          set -euo pipefail
+
+          curl -fsS -X POST \
+            -H "Authorization: token $REPO_PAT" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${PRIVATE_REPO}/issues/${PR_NUMBER}/comments" \
+            -d "$(jq -cn \
+              '{body:("❌ Production deployment failed")}')"
