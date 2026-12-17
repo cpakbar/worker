@@ -1,0 +1,119 @@
+name: Creator Frontend Build
+
+on:
+  repository_dispatch:
+    types: [creator-frontend-build]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or commit SHA in cpakbar/crea-next
+        type: string
+        required: true
+        default: main
+      django_origin:
+        description: HTTPS origin of the Django API
+        type: string
+        required: true
+        default: https://creator.akbarcp.com
+
+permissions: {}
+
+jobs:
+  build:
+    if: github.repository == 'cpakbar/worker'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      packages: write
+    steps:
+      - name: Validate the frontend build request
+        id: request
+        shell: bash
+        env:
+          DISPATCH_REPO: ${{ github.event.client_payload.repository }}
+          DISPATCH_REF: ${{ github.event.client_payload.ref }}
+          DISPATCH_SHA: ${{ github.event.client_payload.sha }}
+          DISPATCH_ORIGIN: ${{ github.event.client_payload.django_origin }}
+          MANUAL_REF: ${{ inputs.ref }}
+          MANUAL_ORIGIN: ${{ inputs.django_origin }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == repository_dispatch ]]; then
+            if [[ "$DISPATCH_REPO" != cpakbar/crea-next ||
+                  ! "$DISPATCH_SHA" =~ ^[0-9a-f]{40}$ ||
+                  "$DISPATCH_REF" != "$DISPATCH_SHA" ]]; then
+              echo "::error::Expected a matching ref and commit SHA from cpakbar/crea-next."
+              exit 1
+            fi
+            ref="$DISPATCH_SHA"
+            origin="$DISPATCH_ORIGIN"
+          else
+            ref="$MANUAL_REF"
+            origin="$MANUAL_ORIGIN"
+          fi
+          if [[ -z "$ref" || "$ref" == *$'\n'* || "$ref" == *$'\r'* ||
+                ! "$origin" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
+            echo "::error::A source ref and an HTTPS Django origin without a path are required."
+            exit 1
+          fi
+          printf 'ref=%s\norigin=%s\n' "$ref" "$origin" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the private frontend repository
+        uses: actions/checkout@v6
+        with:
+          repository: cpakbar/crea-next
+          ref: ${{ steps.request.outputs.ref }}
+          token: ${{ secrets.CREATOR_FRONTEND_READ_TOKEN }}
+          path: frontend
+          persist-credentials: false
+
+      - name: Build and smoke-test the frontend image
+        id: image
+        shell: bash
+        working-directory: frontend
+        env:
+          DJANGO_ORIGIN: ${{ steps.request.outputs.origin }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          image="ghcr.io/cpakbar/crea-next:$sha"
+          # The worker is public and build output could contain private source.
+          if ! docker build --build-arg DJANGO_ORIGIN="$DJANGO_ORIGIN" \
+            --label org.opencontainers.image.source=https://github.com/cpakbar/crea-next \
+            --label org.opencontainers.image.revision="$sha" \
+            --tag "$image" . >"$RUNNER_TEMP/frontend-build.log" 2>&1; then
+            echo "::error::Frontend Docker build failed. Reproduce the build in the private frontend checkout."
+            exit 1
+          fi
+          container="$(docker run --detach --publish 127.0.0.1::3000 "$image")"
+          trap 'docker rm --force "$container" >/dev/null' EXIT
+          for attempt in {1..30}; do
+            health="$(docker inspect --format '{{.State.Health.Status}}' "$container")"
+            if [[ "$health" == healthy || "$health" == unhealthy ]]; then
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$health" != healthy ]]; then
+            echo "::error::The frontend container did not become healthy."
+            exit 1
+          fi
+          address="$(docker port "$container" 3000/tcp)"
+          curl --fail --silent --show-error --max-time 5 "http://$address/health/" |
+            jq -e '.status == "ok"' >/dev/null
+          curl --fail --silent --show-error --max-time 10 "http://$address/" >/dev/null
+          printf 'tag=%s\n' "$image" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the image to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.image.outputs.tag }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" |
+            docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          docker push "$IMAGE"
+          digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
+          printf 'Published `%s`\n\nDigest reference: `%s`\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
