@@ -65,7 +65,11 @@ jobs:
           token: ${{ secrets.CREATOR_BACKEND_READ_TOKEN }}
           persist-credentials: false
 
-      - name: Export the application environment
+      - name: Prepare the environment file
+        shell: bash
+        run: install -m 600 /dev/null .env.deploy
+
+      - name: Export the shared Infisical folder
         uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
         with:
           method: universal
@@ -78,6 +82,41 @@ jobs:
           export-type: file
           file-output-path: /.env.deploy
 
+      - name: Install dotenv parser
+        run: python3 -m pip install --disable-pip-version-check python-dotenv==1.0.1
+
+      - name: Keep application settings in the release environment
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+
+          from dotenv.parser import parse_stream
+
+          path = Path(".env.deploy")
+          required = {"DJANGO_SECRET_KEY", "PGDATABASE", "PGUSER", "PGPASSWORD"}
+          optional = {
+              "BACKEND_PORT", "DJANGO_ALLOWED_HOSTS", "DJANGO_TRUSTED_ORIGINS",
+              "INSTAGRAM_WORKSPACE", "INSTAGRAM_ACCOUNT_ID", "INSTAGRAM_ACCESS_TOKEN",
+              "INSTAGRAM_APP_SECRET", "INSTAGRAM_VERIFY_TOKEN", "INSTAGRAM_API_VERSION",
+              "INSTAGRAM_PUBLIC_ORIGIN", "INSTAGRAM_SENDER_WORKSPACE",
+              "INSTAGRAM_SENDER_DASHBOARD_URL",
+          }
+
+          with path.open(encoding="utf-8", newline="") as stream:
+              bindings = list(parse_stream(stream))
+          if any(binding.error for binding in bindings):
+              raise SystemExit("Invalid Infisical dotenv export")
+          application = [
+              binding for binding in bindings if binding.key in required | optional
+          ]
+          missing = required - {binding.key for binding in application if binding.value}
+          if missing:
+              raise SystemExit(f"Missing application settings: {', '.join(sorted(missing))}")
+          with path.open("w", encoding="utf-8", newline="") as stream:
+              stream.writelines(binding.original.string for binding in application)
+          PYTHON
+
       - name: Load SSH and registry credentials
         uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
         with:
@@ -86,7 +125,7 @@ jobs:
           client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
           project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
           env-slug: prod
-          secret-path: /deploy
+          secret-path: /backend
           include-imports: false
           export-type: env
 
@@ -97,12 +136,12 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          : "${DEPLOY_HOST:?Set DEPLOY_HOST in Infisical /deploy}"
-          : "${DEPLOY_USER:?Set DEPLOY_USER in Infisical /deploy}"
-          : "${DEPLOY_SSH_KEY:?Set DEPLOY_SSH_KEY in Infisical /deploy}"
-          : "${DEPLOY_KNOWN_HOSTS:?Set DEPLOY_KNOWN_HOSTS in Infisical /deploy}"
-          : "${GHCR_USERNAME:?Set GHCR_USERNAME in Infisical /deploy}"
-          : "${GHCR_PAT:?Set GHCR_PAT in Infisical /deploy}"
+          : "${DEPLOY_HOST:?Set DEPLOY_HOST in Infisical /backend}"
+          : "${DEPLOY_USER:?Set DEPLOY_USER in Infisical /backend}"
+          : "${DEPLOY_SSH_KEY:?Set DEPLOY_SSH_KEY in Infisical /backend}"
+          : "${DEPLOY_KNOWN_HOSTS:?Set DEPLOY_KNOWN_HOSTS in Infisical /backend}"
+          : "${GHCR_USERNAME:?Set GHCR_USERNAME in Infisical /backend}"
+          : "${GHCR_PAT:?Set GHCR_PAT in Infisical /backend}"
           [[ "$DEPLOY_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]
           [[ "$DEPLOY_USER" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]
           [[ "$GHCR_USERNAME" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]
